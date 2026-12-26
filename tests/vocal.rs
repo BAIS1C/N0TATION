@@ -31,7 +31,7 @@ fn centred_harmonic_lead_survives_a_louder_panned_tone_bass_and_treble() {
 }
 
 #[test]
-fn written_register_preserves_intervals_raw_detections_and_timing() {
+fn default_preserves_low_pitches_and_only_explicit_octaves_transpose() {
     let x: Vec<_> = (0..RATE * 5)
         .map(|i| {
             if i % (RATE / 2) < RATE / 3 {
@@ -46,25 +46,25 @@ fn written_register_preserves_intervals_raw_detections_and_timing() {
         bpm: Some(120.),
         ..Default::default()
     };
-    let auto = transcribe(&x, RATE, &opts).unwrap();
-    let concert = transcribe(
+    let concert = transcribe(&x, RATE, &opts).unwrap();
+    let shifted = transcribe(
         &x,
         RATE,
         &Options {
-            octave: Some(0),
+            octave: Some(1),
             ..opts
         },
     )
     .unwrap();
-    assert_eq!(auto.written_octaves, 1);
+    assert_eq!(shifted.written_octaves, 1);
     assert_eq!(concert.written_octaves, 0);
-    assert_eq!(auto.events.len(), 10);
-    assert_eq!(auto.score.notes.len(), 10);
+    assert_eq!(shifted.events.len(), 10);
+    assert_eq!(shifted.score.notes.len(), 10);
     assert_eq!(concert.score.notes.len(), 10);
-    for ((e, a), b) in auto
+    for ((e, a), b) in shifted
         .events
         .iter()
-        .zip(&auto.score.notes)
+        .zip(&shifted.score.notes)
         .zip(&concert.score.notes)
     {
         assert_eq!(e.pitch, 57);
@@ -75,9 +75,9 @@ fn written_register_preserves_intervals_raw_detections_and_timing() {
             (b.start_pulse, b.duration_pulses)
         );
     }
-    assert_eq!(auto.abc.matches("V: Vocal\n").count(), 2);
-    assert_eq!(auto.abc.matches("V: Ins\n").count(), 2);
-    assert!(auto.abc.ends_with("V: Ins\nz8 |\n"));
+    assert_eq!(concert.abc.matches("V: Vocal\n").count(), 2);
+    assert_eq!(concert.abc.matches("V: Ins\n").count(), 2);
+    assert!(concert.abc.ends_with("V: Ins\nz8 |\n"));
 }
 
 #[test]

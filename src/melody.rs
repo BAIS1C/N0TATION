@@ -25,11 +25,11 @@ pub struct Analysis {
 }
 struct Frame {
     amp: [f32; 128],
-    centre: [f32; 128],
+    salience: [f32; STATES],
     flux: f32,
     level: f32,
 }
-fn spectra(signal: &[f32], side: Option<&[f32]>) -> (Vec<Frame>, f32) {
+fn spectra(signal: &[f32], side: Option<&[f32]>, vocal: bool) -> (Vec<Frame>, f32) {
     // Partition into fixed contiguous chunks. Each chunk computes one
     // additional frame of context so onset strength is continuous.
     let fft = FftPlanner::new().plan_fft_forward(FFT);
@@ -104,24 +104,28 @@ fn spectra(signal: &[f32], side: Option<&[f32]>) -> (Vec<Frame>, f32) {
         .collect();
     let x = chunks.iter().map(|c| c.1).sum::<f32>();
     let y = chunks.iter().map(|c| c.2).sum::<f32>();
-    let frames = chunks.into_iter().flat_map(|c| c.0);
     let tuning = y.atan2(x) / std::f32::consts::TAU;
-    let frames = frames
+    let frames = chunks
+        .into_par_iter()
+        .flat_map_iter(|c| c.0)
         .map(|(peaks, flux, level)| {
             let mut amp = [0f32; 128];
-            let mut centre = [0f32; 128];
-            for (p, a, ratio) in peaks {
+            let salience = if vocal {
+                comb(&peaks, tuning)
+            } else {
+                [0.; STATES]
+            };
+            for (p, a, _) in peaks {
                 let p = p - tuning;
                 let idx = p.round() as usize;
                 if idx < 128 {
                     let evidence = a * (1. - 0.7 * (p - p.round()).abs());
                     amp[idx] = amp[idx].max(evidence);
-                    centre[idx] = centre[idx].max(evidence * (0.16 + 0.84 * ratio));
                 }
             }
             Frame {
                 amp,
-                centre,
+                salience,
                 flux,
                 level,
             }
@@ -186,49 +190,177 @@ fn evidence(frames: &[Frame], treble: bool) -> Vec<[f32; STATES]> {
     rows
 }
 
-// Ignore sub-bass fundamentals and high percussion in vocal mode.
-// The harmonic stack still has access to the full spectrum.
-const VOCAL_LOW: usize = 52;
-const VOCAL_HIGH: usize = 84;
+// Resolve harmonic spacing before rounding any pitch to the score grid.
+// A missing fundamental can still be supported by the second and third
+// partials. An isolated second harmonic cannot make that decision.
+const VOCAL_LOW: usize = 43;
+const VOCAL_HIGH: usize = 88;
+const SUB: usize = 6;
+const PARTIALS: usize = 10;
+
+fn comb(peaks: &[(f32, f32, f32)], tuning: f32) -> [f32; STATES] {
+    let mut bins = [0f32; 128 * SUB + 16];
+    for &(p, amplitude, centre) in peaks {
+        let x = (p - tuning) * SUB as f32;
+        let centre_gain = 0.10 + 0.90 * centre * centre;
+        let height = (amplitude * centre_gain).sqrt();
+        let k = x.round() as usize;
+        if k < 3 || k + 3 >= bins.len() {
+            continue;
+        }
+        for (i, v) in bins[k - 3..=k + 3].iter_mut().enumerate() {
+            let d = (k + i - 3) as f32 - x;
+            *v = v.max(height * (1. - 0.108 * d * d).max(0.));
+        }
+    }
+    // Round the exact frequency ratios 1:2:...:10 to sixths of a semitone.
+    let offsets: [usize; PARTIALS] = [0, 72, 114, 144, 167, 186, 202, 216, 228, 239];
+    let mut output = [0f32; STATES];
+    for p in VOCAL_LOW..=VOCAL_HIGH {
+        for b in p * SUB - 3..=p * SUB + 3 {
+            let h = offsets.map(|d| bins[b + d]);
+            let [
+                f,
+                second,
+                third,
+                fourth,
+                fifth,
+                sixth,
+                seventh,
+                eighth,
+                ninth,
+                tenth,
+            ] = h;
+            let anchor = f.max(second.min(third));
+            if anchor == 0. {
+                continue;
+            }
+            // Require neighbouring partials at the same fractional tuning.
+            // This limits matches from alternating harmonics of a higher note.
+            let mut paired = 0.;
+            for (i, w) in [1.0, 1.0, 0.85, 0.75, 0.65, 0.55, 0.5, 0.45, 0.4]
+                .iter()
+                .enumerate()
+            {
+                paired += w * h[i].min(h[i + 1]);
+            }
+            let odds = third + 0.85 * fifth + 0.7 * seventh + 0.5 * ninth;
+            let evens = second + 0.85 * fourth + 0.7 * sixth + 0.6 * eighth + 0.5 * tenth;
+            let family = (odds + f).min(evens);
+            let consensus = 0.55 * f + 0.38 * second.min(third) + 1.1 * family + paired;
+            let distance = b.abs_diff(p * SUB) as f32;
+            let val = consensus
+                * (0.52 + 0.48 * anchor / (anchor + 0.45 * consensus))
+                * (1. - 0.036 * distance * distance);
+            output[p - LOW] = output[p - LOW].max(val);
+        }
+    }
+    output
+}
+// Estimate persistent tonal interference using neighbouring 250 ms blocks.
+// A held solo note should survive. Require independent pitch movement
+// before subtracting the part of the spectrum present across the window.
+fn persistent(frames: &[Frame], loud: f32) -> Vec<[f32; STATES]> {
+    const WINDOW_BLOCKS: usize = 25;
+    let blocks: Vec<_> = frames
+        .chunks(25)
+        .map(|fs| {
+            let mut avg = [0f32; STATES];
+            for f in fs {
+                for (x, &s) in avg.iter_mut().zip(f.salience.iter()) {
+                    *x += s / fs.len() as f32;
+                }
+            }
+            avg
+        })
+        .collect();
+    (0..blocks.len())
+        .map(|i| {
+            let start = i
+                .saturating_sub(WINDOW_BLOCKS / 2)
+                .min(blocks.len().saturating_sub(WINDOW_BLOCKS));
+            let window = &blocks[start..blocks.len().min(start + WINDOW_BLOCKS)];
+            let mut floor = [0f32; STATES];
+            let mut moving = 0;
+            for k in 0..=VOCAL_HIGH - LOW {
+                let mut values = [0f32; WINDOW_BLOCKS];
+                for (b, out) in window.iter().zip(&mut values) {
+                    *out = b[k];
+                }
+                let v = &mut values[..window.len()];
+                v.sort_unstable_by(f32::total_cmp);
+                let low = v[window.len() / 6];
+                let high = v[window.len() * 9 / 10];
+                if high > 2. * low + 0.24 * loud {
+                    moving += 1;
+                }
+                floor[k] = if low > 0.12 * loud && low > 0.68 * v[window.len() * 3 / 5] {
+                    low
+                } else {
+                    0.
+                };
+            }
+            if moving < 2 || window.len() < 12 {
+                floor.fill(0.);
+            }
+            floor
+        })
+        .collect()
+}
 fn voice_rows(frames: &[Frame], treble: bool) -> Vec<[f32; STATES]> {
-    let loud = quantile(&frames.iter().map(|f| f.level).collect::<Vec<_>>(), 0.85).max(1e-6);
+    let loud = quantile(&frames.iter().map(|f| f.level).collect::<Vec<_>>(), 0.85)
+        .max(1e-6)
+        .sqrt();
     let mut rows = Vec::with_capacity(frames.len());
-    let mut bed = [0f32; 128];
-    for frame in frames {
+    let mut bed = [0f32; STATES];
+    let floors = persistent(frames, loud);
+    // A mix with strong harmonic families can include backing-only
+    // passages. Let the unvoiced state compete when evidence falls back
+    // to just one or two partials. A solo sinusoid needs no such gate.
+    let richness: Vec<_> = frames
+        .iter()
+        .map(|f| f.salience.iter().copied().fold(0f32, f32::max) / f.level.sqrt().max(loud * 0.25))
+        .collect();
+    let gate = 0.42 * quantile(&richness, 0.85);
+    for (i, frame) in frames.iter().enumerate() {
         let mut row = [0.; STATES];
         let mut best = 0f32;
-        let a = &frame.centre;
         for p in VOCAL_LOW..=VOCAL_HIGH {
-            // Evaluate both even and odd overtones. A strong isolated
-            // overtone with a lower harmonic parent receives less credit.
-            let f = a[p];
-            let h2 = a[p + 12];
-            let h3 = a[p + 19];
-            let h4 = a[p + 24];
-            let h5 = a[p + 28];
-            let support = 0.58 * h2 + 0.45 * h3 + 0.25 * h4 + 0.17 * h5;
-            let source =
-                f + 0.36 * f.min(h2) + 0.36 * f.min(h3) + support.min(f * 1.8 + 0.9 * h2.min(h3));
-            let shadow = 0.65 * a[p - 12].min(f) + 0.38 * a[p - 19].min(f);
-            let centre = if treble { 69.0 } else { 64.0 };
-            let register = 1. / (1. + ((p as f32 - centre) / 10.).powi(2));
-            let novelty = 0.55 + 0.65 * f / (f + bed[p] + 1e-8);
-            // A singer often has several resolvable upper partials even
-            // when a competing instrument has a louder fundamental.
-            let stack = (h2.min(f) + h3.min(f) + h4.min(f) + h5.min(f)) / (f + 0.015 * loud);
-            let value = (source - shadow).max(0.) * register * novelty * (1. + 0.58 * stack);
-            row[p - LOW] = value;
+            let idx = p - LOW;
+            let s = (frame.salience[idx] - 1.2 * floors[i / 25][idx]).max(0.);
+            let centre = if treble { 70.0 } else { 64.0 };
+            // A register preference should not silence an isolated high or
+            // low voice, or override the spacing of a clear harmonic family.
+            let register = (1. / (1. + ((p as f32 - centre) / 16.).powi(2))).max(0.68);
+            let novelty = 0.42 + 0.80 * s / (s + 1.6 * bed[idx] + 1e-8);
+            let value = s * register * novelty;
+            row[idx] = value;
             best = best.max(value);
-            bed[p] += 0.017 * (f - bed[p]);
+            bed[idx] += 0.011 * (s - bed[idx]);
         }
-        let scale = best.max(loud * 0.033);
+        let scale = best.max(loud * 0.16);
         for v in &mut row[..REST] {
-            *v = (*v / scale).sqrt();
+            *v /= scale;
         }
-        row[REST] = if best < loud * 0.008 {
+        row[REST] = if best < loud * 0.035 {
             1.35
         } else {
-            (0.20 * frame.level / scale).clamp(0.32, 1.18)
+            let rest = if floors[i / 25].iter().any(|&s| s > 0.27 * loud) {
+                0.32
+            } else {
+                0.14
+            };
+            // Only use harmonic contrast as a rest cue in sparse frames.
+            // Crowded spectra can mask the overtones of a real voice.
+            let peaks = frame
+                .amp
+                .iter()
+                .filter(|&&a| a > 0.04 * frame.level)
+                .count();
+            let sparse = ((12. - peaks as f32) / 6.).clamp(0., 1.);
+            (rest * frame.level.sqrt() / scale)
+                .max(sparse * gate / richness[i].max(0.01))
+                .clamp(0.30, 1.35)
         };
         rows.push(row);
     }
@@ -264,36 +396,53 @@ fn track(rows: &[[f32; STATES]], onsets: &[f32], vocal: bool) -> Vec<usize> {
             .iter()
             .copied()
             .fold(0f32, f32::max);
-        for (to, &weight) in row.iter().enumerate() {
-            if weight == 0.
-                && to != REST
-                && (!vocal || !(VOCAL_LOW..=VOCAL_HIGH).contains(&(to + LOW)))
-            {
+        // Cache the transition cost by interval. All incoming path
+        // scores are <= 0, so a jump costing more than the deficit of
+        // the current pitch cannot beat staying on that pitch.
+        let pitches = if vocal { VOCAL_HIGH - LOW + 1 } else { REST };
+        let mut tolls = [0f32; STATES];
+        for (jump, toll) in tolls.iter_mut().enumerate().take(pitches).skip(1) {
+            let d = jump as f32;
+            *toll = if vocal {
+                3.4 * (1. - 0.34 * strength.min(1.)) + 0.25 * d + 0.032 * d * d
+            } else {
+                (2.25 + 0.095 * d) * (1. - 0.44 * strength.min(1.))
+            };
+        }
+        let rest_cost = if vocal { 3.15 } else { 1.85 };
+        for to in 0..pitches {
+            if !vocal && row[to] == 0. {
                 continue;
             }
-            for (from, &cost) in costs.iter().enumerate() {
-                let jump = to.abs_diff(from);
-                let toll = if jump == 0 {
-                    0.
-                } else if vocal && from == REST && last_pitch != REST && gap < 24 {
-                    // Passing through one unvoiced frame must not be a
-                    // shortcut around the octave penalty. A new phrase
-                    // after a rest is free to start in another register.
-                    let d = to.abs_diff(last_pitch) as f32;
-                    3.15 + (1. - gap as f32 / 24.) * 0.036 * d * d
-                } else if to == REST || from == REST {
-                    if vocal { 3.15 } else { 1.85 }
-                } else if vocal {
-                    let d = jump as f32;
-                    2.8 * (1. - 0.36 * strength.min(1.)) + 0.24 * d + 0.029 * d * d
-                } else {
-                    (2.25 + 0.095 * jump as f32) * (1. - 0.44 * strength.min(1.))
-                };
-                let v = cost - toll + weight;
+            let radius = tolls[..pitches]
+                .partition_point(|&cost| cost <= -costs[to])
+                .saturating_sub(1);
+            for from in to.saturating_sub(radius)..=(to + radius).min(pitches - 1) {
+                let v = costs[from] - tolls[to.abs_diff(from)] + row[to];
                 if v > next[to] {
                     next[to] = v;
                     back[i][to] = from as u8;
                 }
+            }
+            // A brief dropout cannot erase the cost of an octave jump.
+            let toll = if vocal && last_pitch != REST && gap < 24 {
+                let d = to.abs_diff(last_pitch) as f32;
+                rest_cost + (1. - gap as f32 / 24.) * 0.055 * d * d
+            } else {
+                rest_cost
+            };
+            let v = costs[REST] - toll + row[to];
+            if v > next[to] {
+                next[to] = v;
+                back[i][to] = REST as u8;
+            }
+        }
+        for from in (0..pitches).chain(std::iter::once(REST)) {
+            let toll = if from == REST { 0. } else { rest_cost };
+            let v = costs[from] - toll + row[REST];
+            if v > next[REST] {
+                next[REST] = v;
+                back[i][REST] = from as u8;
             }
         }
         let parent = back[i][REST] as usize;
@@ -313,6 +462,23 @@ fn track(rows: &[[f32; STATES]], onsets: &[f32], vocal: bool) -> Vec<usize> {
     }
     path
 }
+fn normalised_onset(frames: &[Frame]) -> Vec<f32> {
+    let mut flux: Vec<f32> = frames.iter().map(|f| f.flux).collect();
+    let scale = quantile(&flux, 0.94).max(1e-6);
+    for f in &mut flux {
+        *f /= scale;
+    }
+    flux
+}
+
+pub(crate) fn accompaniment(signal: &[f32]) -> (Vec<f32>, Vec<[f32; 128]>) {
+    let (frames, _) = spectra(signal, None, false);
+    (
+        normalised_onset(&frames),
+        frames.into_iter().map(|f| f.amp).collect(),
+    )
+}
+
 pub fn extract(
     signal: &[f32],
     side: Option<&[f32]>,
@@ -320,15 +486,13 @@ pub fn extract(
     treble: bool,
     vocal: bool,
 ) -> (Analysis, Vec<[f32; 128]>) {
-    let (frames, tuning) = spectra(signal, side);
+    let (frames, tuning) = spectra(signal, side, vocal);
     let rows = if vocal {
         voice_rows(&frames, treble)
     } else {
         evidence(&frames, treble)
     };
-    let onset: Vec<f32> = frames.iter().map(|f| f.flux).collect();
-    let scale = quantile(&onset, 0.94).max(1e-6);
-    let onset: Vec<f32> = onset.iter().map(|&f| f / scale).collect();
+    let onset = normalised_onset(&frames);
     let path = track(&rows, &onset, vocal);
     let mut notes = Vec::new();
     let mut i = 0;
@@ -346,9 +510,20 @@ pub fn extract(
                 if !peak || t - start < if vocal { 11 } else { 8 } || (vocal && j - t < 9) {
                     continue;
                 }
-                let a = |k: usize| frames[k].amp[pitch as usize];
+                let a = |k: usize| {
+                    if vocal {
+                        frames[k].salience[state]
+                    } else {
+                        frames[k].amp[pitch as usize]
+                    }
+                };
                 let low = (t - 5..t).map(a).fold(f32::INFINITY, f32::min);
-                if a(t + 2) > 2.1 * low && a(t + 2) > frames[t + 2].level * 0.18 {
+                let attack = if vocal {
+                    a(t + 2) > 1.75 * low && a(t + 2) > 0.58 * frames[t + 2].level.sqrt()
+                } else {
+                    a(t + 2) > 2.1 * low && a(t + 2) > frames[t + 2].level * 0.18
+                };
+                if attack {
                     notes.push(Event {
                         start: start as f64 / 100.,
                         stop: t as f64 / 100.,
@@ -388,7 +563,7 @@ mod tests {
     use super::*;
     #[test]
     fn silence_has_no_foreground() {
-        let (frames, _) = spectra(&vec![0.; RATE as usize], None);
+        let (frames, _) = spectra(&vec![0.; RATE as usize], None, false);
         assert!(
             track(&evidence(&frames, false), &vec![0.; frames.len()], false)
                 .iter()
@@ -403,7 +578,7 @@ mod tests {
                 x.sin() + 0.6 * (x * 2.).sin()
             })
             .collect();
-        let (frames, _) = spectra(&s, None);
+        let (frames, _) = spectra(&s, None, false);
         for treble in [false, true] {
             let path = track(&evidence(&frames, treble), &vec![0.; frames.len()], false);
             assert!(path.iter().filter(|&&p| p + LOW == 69).count() > 90);

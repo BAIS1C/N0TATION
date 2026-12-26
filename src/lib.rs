@@ -67,8 +67,8 @@ pub struct Options {
     pub treble: bool,
     /// Apply vocal tracking and write the melody to the Vocal voice.
     pub vocal: bool,
-    /// Set a written octave shift (-2 to 2). None places vocal scores
-    /// in a compact lead-sheet register. Raw events stay at detected pitch.
+    /// Optional written octave shift (-2 to 2). None keeps the detected
+    /// pitch. Raw events are never transposed.
     pub octave: Option<i8>,
     /// Quarter notes per minute. None estimates a constant tempo.
     pub bpm: Option<f32>,
@@ -124,6 +124,30 @@ pub fn transcribe_mix(
     sample_rate: u32,
     options: &Options,
 ) -> Result<Transcription, String> {
+    analyse(mono, side, sample_rate, None, options)
+}
+
+/// Follow a supplied, time-aligned mono vocal stem while measuring the
+/// tempo, key and chords on the original mono mix. Keep the same time
+/// origin in both files. The sample rates may differ. At most 20 ms of
+/// end padding is trimmed or added to the stem to accommodate codecs.
+pub fn transcribe_with_vocal_stem(
+    mix: &[f32],
+    mix_rate: u32,
+    vocals: &[f32],
+    vocal_rate: u32,
+    options: &Options,
+) -> Result<Transcription, String> {
+    analyse(mix, None, mix_rate, Some((vocals, vocal_rate)), options)
+}
+
+fn analyse(
+    mono: &[f32],
+    side: Option<&[f32]>,
+    sample_rate: u32,
+    stem: Option<(&[f32], u32)>,
+    options: &Options,
+) -> Result<Transcription, String> {
     if !(8_000..=192_000).contains(&sample_rate)
         || !(sample_rate as usize..=600 * sample_rate as usize).contains(&mono.len())
     {
@@ -158,19 +182,44 @@ pub fn transcribe_mix(
         return Err("PCM samples must be finite and scaled to nominal unit amplitude".into());
     }
     let duration_seconds = mono.len() as f64 / sample_rate as f64;
+    if let Some((v, rate)) = stem {
+        if !options.vocal {
+            return Err("A vocal stem requires vocal mode".into());
+        }
+        if !(8_000..=192_000).contains(&rate)
+            || !(rate as usize..=600 * rate as usize).contains(&v.len())
+            || (v.len() as u64 * u64::from(sample_rate))
+                .abs_diff(mono.len() as u64 * u64::from(rate))
+                * 50
+                > u64::from(rate) * u64::from(sample_rate)
+            || v.iter().any(|n| !n.is_finite() || n.abs() > 16.)
+        {
+            return Err("Supply finite vocal stem PCM at 8 to 192 kHz matching the mix duration within 20 ms".into());
+        }
+    }
     let signal = dsp::resample(mono, sample_rate);
     let difference = if options.vocal {
         side.map(|s| dsp::resample(s, sample_rate))
     } else {
         None
     };
-    let (analysis, spectra) = melody::extract(
-        &signal,
-        difference.as_deref(),
-        duration_seconds,
-        options.treble,
-        options.vocal,
-    );
+    let (analysis, spectra) = if let Some((v, rate)) = stem {
+        let mut lead = dsp::resample(v, rate);
+        lead.resize(signal.len(), 0.);
+        let (mut analysis, _) =
+            melody::extract(&lead, None, duration_seconds, options.treble, true);
+        let (onset, spectra) = melody::accompaniment(&signal);
+        analysis.onset = onset;
+        (analysis, spectra)
+    } else {
+        melody::extract(
+            &signal,
+            difference.as_deref(),
+            duration_seconds,
+            options.treble,
+            options.vocal,
+        )
+    };
     if analysis.notes.is_empty() {
         return Err("No pitched lead detected".into());
     }
@@ -180,20 +229,7 @@ pub fn transcribe_mix(
     });
     let bpm = (bpm * 10.).round() / 10.;
     let (mut notes, omitted_events) = grid::quantize(&analysis.notes, bpm, options.vocal);
-    let written_octaves = options.octave.unwrap_or_else(|| {
-        if !options.vocal || notes.len() < 8 {
-            return 0;
-        }
-        let mut pitches: Vec<u8> = notes.iter().map(|n| n.pitch).collect();
-        let mid = pitches.len() / 2;
-        let median = *pitches.select_nth_unstable(mid).1;
-        // Use one transposition for the entire take. Never fold individual notes.
-        match median {
-            ..=65 => 1,
-            78.. => -1,
-            _ => 0,
-        }
-    });
+    let written_octaves = options.octave.unwrap_or(0);
     for n in &mut notes {
         let pitch = i16::from(n.pitch) + i16::from(written_octaves) * 12;
         if !(0..=127).contains(&pitch) {

@@ -1,6 +1,6 @@
 [package]
 name = "n0tation"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Offline audio to ABC lead sheet and MIDI transcription for Rust"
@@ -9,7 +9,7 @@ repository = "https://github.com/BAIS1C/N0TATION"
 keywords = ["music", "transcription", "abc", "midi", "dsp"]
 categories = ["multimedia::audio", "command-line-utilities"]
 authors = ["BAIS1C"]
-include = ["src/**", "tests/**", "Cargo.toml", "Cargo.lock", "LICENSE", "README.md", "docs/*"]
+include = ["src/**", "tests/**", "examples/pitch_probe.rs", "Cargo.toml", "Cargo.lock", "LICENSE", "README.md", "docs/*"]
 
 [lib]
 path = "src/lib.rs"

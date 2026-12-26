@@ -8,13 +8,17 @@ The CLI decodes one local audio track. The library accepts PCM with no path, sub
 
 `decode` and `transcribe` support mono. `decode_mix` preserves the stereo difference channel through 96 kHz. `transcribe_mix` accepts a channel average and an optional sample-aligned half-difference. The CLI skips side-channel allocation for instrumental runs.
 
+With a separate vocal stem, `transcribe_with_vocal_stem` measures pitch and note attacks on the stem and obtains tempo, key and chords from the mix. Check finite PCM, rate, mode and duration before analysis. Match both signals at sample zero. End padding or trimming is limited to 20 ms. A silent stem must fail.
+
 ## Analysis
 
-Resample each signal to 12 kHz. A windowed spectrum every 10 ms supplies tuning, spectral flux and harmonic peaks. Harmony uses the original mix. Vocal mode attenuates side-dominant peaks and scores fundamentals from MIDI 52 through 84. It favours harmonic support and penalises large pitch changes quadratically, including changes across very short rests. Instrumental mode retains MIDI 43 through 104. Either mode can favour higher lines. The tracker follows one path. It can follow the wrong source, especially with a doubled singer or a prominent centred instrument.
+Resample each signal to 12 kHz. A windowed spectrum every 10 ms supplies tuning, spectral flux and harmonic peaks. Vocal mode tests candidate fundamentals from MIDI 43 through 88. Project the stereo-weighted peaks onto a fine log-frequency grid. Test ten partial positions at a common offset in sixths of a semitone. Neighbouring partials, particularly the second and third, support a weak or missing fundamental. Even harmonics alone are ambiguous.
+
+Estimate persistent background energy over adjacent quarter-second blocks. Require movement elsewhere before reducing a persistent pitch. In sparse frames, let a drop in harmonic support favour a rest. Track one pitch path, penalising large jumps across short gaps and detecting new attacks on a repeated pitch from renewed harmonic support. Instrumental mode retains its own spectral weighting from MIDI 43 through 104. Either tracker can follow another instrument or backing singer.
 
 Estimate a constant pulse from recurring attacks, then refine it over multiple beats. Preserve the recording origin and round BPM to tenths. Convert event times to a 1/16 vocal or 1/32 instrumental grid at 960 pulses per quarter. Resolve onset collisions in a vacant neighbouring slot within 0.7 of a grid unit of the original onset. Count unresolved collisions and preserve raw events. Compute total grid units from sample count and integer tenths of BPM to avoid an extra bar from floating-point rounding.
 
-The optional written octave shift follows quantisation. With eight or more vocal notes, use the upper median pitch to select one octave up at 65 or below, one down at 78 or above, otherwise zero. Explicit octave settings override this rule. Keep detected pitches in `events`, report `written_octaves` and use the same written pitches for the score, ABC and MIDI.
+Keep pitches at their detected octave unless the caller explicitly requests transposition. Report `written_octaves`. Raw events remain unshifted. The written score, ABC and MIDI share one register.
 
 Estimate key from half-beat pitch-class distributions. Track chord changes on beats with lower transition costs at bar and half-bar boundaries. A soft key preference permits major dominants in minor keys and well-supported chromatic changes. Sustained seventh evidence can extend a triad. Unknown spans create no symbol, so a previous symbol may continue across a gap.
 
@@ -24,4 +28,4 @@ Write four bars at a time for Vocal then Ins, including an aligned rest in each 
 
 ## Checks
 
-Use synthetic signals, boundary cases, offline release builds and independent consumer checks. Test both decoder and PCM-only feature sets. Benchmark fresh processes with fresh outputs and record hardware, flags and timing boundaries. Measure detected pitch and written pitch separately. Reader acceptance establishes input compatibility only. See [vocal evaluation](vocal-evaluation.md).
+Use synthetic signals, boundary cases, offline release builds and independent consumer checks. Test both decoder and PCM-only feature sets. Benchmark fresh processes with fresh outputs and record hardware, flags and timing boundaries. Measure detected pitch and written pitch separately. Reader acceptance establishes input compatibility only. See [pitch evaluation](pitch-evaluation.md) for 0.3 and [vocal evaluation](vocal-evaluation.md) for 0.2.
