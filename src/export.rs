@@ -1,102 +1,147 @@
 //! ABC and Standard MIDI File export. Codex Desktop GPT-6 (gpt-6).
-use crate::{PPQN, Score};
+use crate::{Chord, Note, PPQN, Score};
 
-const STEP: u64 = PPQN / 8;
 const ABC_LIMIT: usize = 1024 * 1024;
 
-// Always spell the accidental, even on a natural. A key signature or
-// accidental on an earlier note in the bar must never change the pitch.
-fn pitch(out: &mut String, midi: u8) {
-    let class = usize::from(midi % 12);
-    let letter = b"CCDDEFFGGAAB"[class] as char;
-    out.push(if [1, 3, 6, 8, 10].contains(&class) {
-        '^'
-    } else {
-        '='
-    });
-    if midi >= 72 {
-        out.push(letter.to_ascii_lowercase());
-        out.extend(std::iter::repeat_n('\'', usize::from(midi / 12 - 6)));
-    } else {
-        out.push(letter);
-        out.extend(std::iter::repeat_n(',', usize::from(5 - midi / 12)));
+struct Key {
+    signature: [i8; 7],
+    // Map each chromatic class to a letter index and accidental.
+    spelling: [(usize, i8); 12],
+}
+
+impl Key {
+    fn new(key: &str) -> Result<Self, String> {
+        let fifths: i8 = match key {
+            "Cb" | "Abm" => -7,
+            "Gb" | "Ebm" => -6,
+            "Db" | "Bbm" => -5,
+            "Ab" | "Fm" => -4,
+            "Eb" | "Cm" => -3,
+            "Bb" | "Gm" => -2,
+            "F" | "Dm" => -1,
+            "C" | "Am" => 0,
+            "G" | "Em" => 1,
+            "D" | "Bm" => 2,
+            "A" | "F#m" => 3,
+            "E" | "C#m" => 4,
+            "B" | "G#m" => 5,
+            "F#" | "D#m" => 6,
+            "C#" | "A#m" => 7,
+            _ => return Err("Unsupported major or minor key".into()),
+        };
+        let mut signature = [0; 7];
+        // C D E F G A B indices in order of sharps or flats.
+        let order = if fifths < 0 {
+            [6, 2, 5, 1, 4, 0, 3]
+        } else {
+            [3, 0, 4, 1, 5, 2, 6]
+        };
+        for &i in &order[..fifths.unsigned_abs() as usize] {
+            signature[i] = fifths.signum();
+        }
+
+        // Prefer flats in flat keys and sharps elsewhere. Natural notes
+        // take priority, then notes in the actual scale (including Cb/E#).
+        let mut spelling = [(0, 0); 12];
+        let bias = if fifths < 0 { -1 } else { 1 };
+        for row in [[bias; 7], [0; 7], signature] {
+            for (i, natural) in [0i8, 2, 4, 5, 7, 9, 11].into_iter().enumerate() {
+                spelling[(natural + row[i]).rem_euclid(12) as usize] = (i, row[i]);
+            }
+        }
+        Ok(Self {
+            signature,
+            spelling,
+        })
+    }
+
+    fn pitch(&self, out: &mut String, midi: u8, carry: &mut [[i8; 7]; 12]) {
+        let (index, shift) = self.spelling[usize::from(midi % 12)];
+        let octave = (i16::from(midi) - i16::from(shift)).div_euclid(12);
+        // Slot zero includes the B# below MIDI 0. A written accidental
+        // affects only this letter in this octave until the next bar.
+        let current = &mut carry[(octave + 1) as usize][index];
+        if *current != shift {
+            out.push(match shift {
+                -1 => '_',
+                0 => '=',
+                _ => '^',
+            });
+            *current = shift;
+        }
+        let letter = b"CDEFGAB"[index] as char;
+        if octave >= 6 {
+            out.push(letter.to_ascii_lowercase());
+            out.extend(std::iter::repeat_n('\'', (octave - 6) as usize));
+        } else {
+            out.push(letter);
+            out.extend(std::iter::repeat_n(',', (5 - octave) as usize));
+        }
     }
 }
 
-fn voice(out: &mut String, score: &Score, vocal: bool) -> Result<(), String> {
-    out.push_str(if vocal { "V: Vocal\n" } else { "V: Ins\n" });
-    let mut notes = score
-        .notes
-        .iter()
-        .filter(|_| score.vocal == vocal)
-        .peekable();
-    let mut chords = score.chords.iter().filter(|_| vocal).peekable();
-    let bar = u64::from(score.meter) * PPQN;
-    let end = score.end_pulse.div_ceil(bar) * bar;
-    let mut t = 0;
-    while t < end {
-        if let Some(c) = chords.next_if(|c| c.start_pulse == t) {
-            out.push('"');
-            out.push_str(&c.symbol);
-            out.push('"');
-        }
-        // Split the active note or rest only at the next required boundary.
-        let mut next = (t / bar + 1) * bar;
-        if let Some(c) = chords.peek() {
-            next = next.min(c.start_pulse);
-        }
-        let mut tie = false;
-        if let Some(n) = notes.peek().filter(|n| n.start_pulse <= t) {
-            let stop = n.start_pulse + n.duration_pulses;
-            next = next.min(stop);
-            pitch(out, n.pitch);
-            tie = next < stop;
-            if !tie {
-                notes.next();
+// The head of each slice is the next event, or the note still sounding
+// across a chord, bar or four-bar line boundary.
+struct Voice<'a> {
+    notes: &'a [Note],
+    chords: &'a [Chord],
+}
+
+impl Voice<'_> {
+    fn bar(
+        &mut self,
+        out: &mut String,
+        key: &Key,
+        mut t: u64,
+        end: u64,
+        step: u64,
+    ) -> Result<(), String> {
+        let mut carry = [key.signature; 12];
+        while t < end {
+            if let Some(c) = self.chords.first().filter(|c| c.start_pulse == t) {
+                out.push('"');
+                out.push_str(&c.symbol);
+                out.push('"');
+                self.chords = &self.chords[1..];
             }
-        } else {
-            if let Some(n) = notes.peek() {
-                next = next.min(n.start_pulse);
-            }
-            out.push('z');
-        }
-        if next <= t || !next.is_multiple_of(STEP) {
-            return Err("Nonpositive or off-grid ABC duration".into());
-        }
-        let units = (next - t) / STEP;
-        if units > 1 {
-            out.push_str(&units.to_string());
-        }
-        if tie {
-            out.push('-');
-        }
-        out.push(' ');
-        t = next;
-        if t.is_multiple_of(bar) {
-            out.push('|');
-            out.push(if t == end || t.is_multiple_of(4 * bar) {
-                '\n'
+            let mut next = self.chords.first().map_or(end, |c| end.min(c.start_pulse));
+            let mut tie = false;
+            if let Some(n) = self.notes.first().filter(|n| n.start_pulse <= t) {
+                let stop = n.start_pulse + n.duration_pulses;
+                next = next.min(stop);
+                key.pitch(out, n.pitch, &mut carry);
+                tie = next < stop;
+                if !tie {
+                    self.notes = &self.notes[1..];
+                }
             } else {
-                ' '
-            });
+                if let Some(n) = self.notes.first() {
+                    next = next.min(n.start_pulse);
+                }
+                out.push('z');
+            }
+            if next <= t || !next.is_multiple_of(step) {
+                return Err("Nonpositive or off-grid ABC duration".into());
+            }
+            let units = (next - t) / step;
+            if units > 1 {
+                out.push_str(&units.to_string());
+            }
+            if tie {
+                out.push('-');
+            }
+            t = next;
         }
-        if out.len() > ABC_LIMIT {
-            return Err("ABC exceeds 1 MiB".into());
-        }
+        out.push_str(" |");
+        Ok(())
     }
-    Ok(())
 }
 
 pub(crate) fn abc(score: &Score) -> Result<String, String> {
-    if !matches!(score.meter, 3 | 4)
+    if !matches!(score.meter, 2..=4)
         || !(40.0..=240.0).contains(&score.bpm)
         || score.end_pulse == 0
         || score.end_pulse > 0x0fff_ffff
-        || score.key.is_empty()
-        || !score
-            .key
-            .chars()
-            .all(|x| x.is_ascii_alphabetic() || x == '#')
         || score.title.chars().any(|x| x.is_control() || x == '%')
     {
         return Err("Invalid ABC header or duration".into());
@@ -122,12 +167,36 @@ pub(crate) fn abc(score: &Score) -> Result<String, String> {
     }) {
         return Err("Invalid ABC chord".into());
     }
+    let key = Key::new(&score.key)?;
+    let denominator = if score.vocal { 16 } else { 32 };
+    let step = 4 * PPQN / denominator;
     let mut out = format!(
-        "X:1\nT:{}\nM:{}/4\nL:1/32\nQ:1/4={}\nV: Vocal name=\"Vocal Melody\"\nV: Ins name=\"Ins Melody\"\nK:{}\n",
+        "X:1\nT:{}\nM:{}/4\nL:1/{denominator}\nQ:1/4={}\nV: Vocal name=\"Vocal Melody\"\nV: Ins name=\"Ins Melody\"\nK:{}\n",
         score.title, score.meter, score.bpm, score.key
     );
-    voice(&mut out, score, true)?;
-    voice(&mut out, score, false)?;
+    let mut vocal = Voice {
+        notes: if score.vocal { &score.notes } else { &[] },
+        chords: &score.chords,
+    };
+    let mut ins = Voice {
+        notes: if score.vocal { &[] } else { &score.notes },
+        chords: &[],
+    };
+    let bar = u64::from(score.meter) * PPQN;
+    let count = score.end_pulse.div_ceil(bar);
+    for first in (0..count).step_by(4) {
+        let limit = count.min(first + 4);
+        for (label, voice) in [("V: Vocal\n", &mut vocal), ("V: Ins\n", &mut ins)] {
+            out.push_str(label);
+            for i in first..limit {
+                voice.bar(&mut out, &key, i * bar, (i + 1) * bar, step)?;
+                out.push(if i + 1 == limit { '\n' } else { ' ' });
+            }
+            if out.len() > ABC_LIMIT {
+                return Err("ABC exceeds 1 MiB".into());
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -183,6 +252,8 @@ mod tests {
     use super::*;
     use crate::{Chord, Note};
 
+    const STEP: u64 = PPQN / 8;
+
     fn fixture() -> Score {
         Score {
             title: "Boundaries".into(),
@@ -206,10 +277,15 @@ mod tests {
 
     #[test]
     fn ties_over_bar_and_chord_change_and_pads_both_voices() {
-        let text = abc(&fixture()).unwrap();
-        assert!(text.contains("M:3/4\nL:1/32\nQ:1/4=112.5\n"));
-        assert!(text.contains("V: Vocal\nz23 =F- | =F2- \"C\"=F z21 |\n"));
-        assert!(text.ends_with("V: Ins\nz24 | z24 |\n"));
+        let mut s = fixture();
+        s.notes[0].start_pulse = 22 * STEP;
+        s.notes[0].duration_pulses = 8 * STEP;
+        s.chords[0].start_pulse = 28 * STEP;
+        s.end_pulse = 30 * STEP;
+        let text = abc(&s).unwrap();
+        assert!(text.contains("M:3/4\nL:1/16\nQ:1/4=112.5\n"));
+        assert!(text.contains("V: Vocal\nz11=F- | =F2-\"C\"Fz9 |\n"));
+        assert!(text.ends_with("V: Ins\nz12 | z12 |\n"));
     }
 
     #[test]
@@ -218,12 +294,75 @@ mod tests {
         s.vocal = false;
         s.notes[0].pitch = 73;
         let text = abc(&s).unwrap();
-        assert!(text.ends_with("V: Vocal\nz24 | z2 \"C\"z22 |\nV: Ins\nz23 ^c- | ^c3 z21 |\n"));
+        assert!(text.contains("L:1/32\n"));
+        assert!(text.ends_with("V: Vocal\nz24 | z2\"C\"z22 |\nV: Ins\nz23^c- | ^c3z21 |\n"));
+    }
+
+    #[test]
+    fn ties_survive_four_bar_voice_switch_and_short_final_block() {
+        let mut s = fixture();
+        s.meter = 2;
+        s.chords.clear();
+        s.notes[0].start_pulse = 31 * 2 * STEP;
+        s.notes[0].duration_pulses = 6 * STEP;
+        s.end_pulse = 68 * STEP;
+        let text = abc(&s).unwrap();
+        assert!(text.contains("M:2/4\nL:1/16"));
+        assert!(text.ends_with(concat!(
+            "V: Vocal\nz8 | z8 | z8 | z7=F- |\n",
+            "V: Ins\nz8 | z8 | z8 | z8 |\n",
+            "V: Vocal\n=F2z6 |\n",
+            "V: Ins\nz8 |\n",
+        )));
+    }
+
+    #[test]
+    fn g_minor_spelling_tracks_each_octave_and_resets_at_bar() {
+        let mut s = fixture();
+        s.key = "Gm".into();
+        s.meter = 2;
+        s.chords.clear();
+        s.notes = [70, 71, 71, 82, 70, 63, 64, 64, 70, 63, 64, 63]
+            .into_iter()
+            .enumerate()
+            .map(|(i, pitch)| Note {
+                pitch,
+                start_pulse: i as u64 * 2 * STEP,
+                duration_pulses: 2 * STEP,
+                velocity: 80,
+            })
+            .collect();
+        s.end_pulse = 24 * STEP;
+        assert!(
+            abc(&s)
+                .unwrap()
+                .contains("V: Vocal\nB=BBb_BE=EE | BE=E_Ez4 |\n")
+        );
+    }
+
+    #[test]
+    fn diatonic_spelling_handles_octave_crossings_and_all_midi_pitches() {
+        for (name, midi, expected) in [
+            ("Ebm", 59, "C"),
+            ("F#", 65, "E"),
+            ("C#", 60, "B,"),
+            ("Bb", 61, "_D"),
+        ] {
+            let key = Key::new(name).unwrap();
+            let mut out = String::new();
+            key.pitch(&mut out, midi, &mut [key.signature; 12]);
+            assert_eq!(out, expected);
+            for pitch in 0..=127 {
+                key.pitch(&mut out, pitch, &mut [key.signature; 12]);
+            }
+        }
     }
 
     #[test]
     fn rejects_corrupt_grid_and_header() {
         let mut s = fixture();
+        assert!(abc(&s).is_err()); // A half-step outside the vocal grid.
+        s.vocal = false;
         s.notes[0].duration_pulses -= 1;
         assert!(abc(&s).is_err());
         s.notes.clear();

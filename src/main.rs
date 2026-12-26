@@ -1,6 +1,6 @@
 //! N0TATION command-line interface. Codex Desktop GPT-6 (gpt-6).
 #![forbid(unsafe_code)]
-use n0tation::{Options, decode, transcribe};
+use n0tation::{Decoded, Options, decode, decode_mix, transcribe_mix};
 use serde_json::json;
 use std::{
     env, fs,
@@ -9,7 +9,7 @@ use std::{
     process::ExitCode,
     time::Instant,
 };
-const USAGE: &str = "n0tation INPUT [NEW_DIRECTORY] [--treble] [--vocal] [--bpm 40..240] [--meter 3|4] [--title TEXT]";
+const USAGE: &str = "n0tation INPUT [NEW_DIRECTORY] [--treble] [--vocal|--instrumental] [--octave -2..2] [--bpm 40..240] [--meter 2|3|4] [--title TEXT]";
 fn save(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
     let mut f = fs::File::create_new(dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
     f.write_all(bytes)
@@ -24,7 +24,7 @@ fn run() -> Result<(), String> {
     };
     if input == "--help" || input == "-h" {
         println!(
-            "N0TATION {}\n{USAGE}\n\nOutputs score.abc, score.mid, analysis.json and events.json.\nDefault directory: INPUT.n0tation. Existing directories are left alone.\n--treble favours a moving upper register. --vocal assigns the line to Vocal.\nDefault meter is 4/4. BPM is estimated unless specified.",
+            "N0TATION {}\n{USAGE}\n\nOutputs score.abc, score.mid, analysis.json and events.json.\nDefault directory: INPUT.n0tation. Existing directories are left alone.\n--treble favours a moving upper register. Vocal is the default. Use --instrumental for wide range or --octave 0 for concert pitch.\nDefault meter is 4/4. BPM is estimated unless specified.",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
@@ -48,6 +48,14 @@ fn run() -> Result<(), String> {
         match arg.to_str() {
             Some("--treble") => opt.treble = true,
             Some("--vocal") => opt.vocal = true,
+            Some("--instrumental") => opt.vocal = false,
+            Some("--octave") => {
+                opt.octave = Some(
+                    args.next()
+                        .and_then(|s| s.to_str()?.parse().ok())
+                        .ok_or("Expected --octave -2 to 2")?,
+                )
+            }
             Some("--bpm") => {
                 opt.bpm = Some(
                     args.next()
@@ -59,7 +67,7 @@ fn run() -> Result<(), String> {
                 opt.meter = args
                     .next()
                     .and_then(|s| s.to_str()?.parse().ok())
-                    .ok_or("Expected --meter 3 or 4")?
+                    .ok_or("Expected --meter 2, 3 or 4")?
             }
             Some("--title") => {
                 opt.title = args
@@ -78,17 +86,30 @@ fn run() -> Result<(), String> {
     if dir.try_exists().map_err(|e| e.to_string())? {
         return Err("Choose a new output directory".into());
     }
-    let (samples, rate) = decode(Path::new(&input))?;
+    let audio = if opt.vocal {
+        decode_mix(Path::new(&input))?
+    } else {
+        let (mono, sample_rate) = decode(Path::new(&input))?;
+        Decoded {
+            mono,
+            side: None,
+            sample_rate,
+        }
+    };
+    let rate = audio.sample_rate;
     let decoded = start.elapsed();
-    let take = transcribe(&samples, rate, &opt)?;
+    let take = transcribe_mix(&audio.mono, audio.side.as_deref(), rate, &opt)?;
     let analysed = start.elapsed();
     let s = &take.score;
     let summary = json!({
         "product":"N0TATION","version":env!("CARGO_PKG_VERSION"),
         "duration_s":take.duration_seconds,"sample_rate":rate,"ppqn":n0tation::PPQN,
+        "written_octaves":take.written_octaves,"stereo_focus":opt.vocal && audio.side.is_some(),
         "treble":opt.treble,"voice":if opt.vocal{"Vocal"}else{"Ins"},
         "bpm":(f64::from(s.bpm)*10.).round()/10.,"meter":format!("{}/4",s.meter),"key":s.key,"notes":s.notes.len(),
         "chords":s.chords.len(),"grid_collisions_omitted":take.omitted_events,
+        "partial":take.omitted_events>0,"detected_events":take.events.len(),
+        "jumps_over_octave":s.notes.windows(2).filter(|p|p[0].pitch.abs_diff(p[1].pitch)>12).count(),
         "tuning_semitones":take.tuning_semitones,
         "decode_s":decoded.as_secs_f64(),"transcribe_s":(analysed-decoded).as_secs_f64()
     });
@@ -104,6 +125,18 @@ fn run() -> Result<(), String> {
     save(&dir, "events.json", &events)?;
     save(&dir, "analysis.json", pretty.as_bytes())?;
     println!("{pretty}");
+    if opt.octave.is_none() && take.written_octaves != 0 {
+        eprintln!(
+            "Vocal score shifted by {:+} octave. Use --octave 0 to keep detected pitches.",
+            take.written_octaves
+        );
+    }
+    if take.omitted_events > 0 {
+        eprintln!(
+            "Partial score: {} grid collisions. Raw detections are in events.json.",
+            take.omitted_events
+        );
+    }
     eprintln!(
         "Wrote {} in {:.3} s",
         dir.display(),

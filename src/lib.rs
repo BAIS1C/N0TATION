@@ -7,7 +7,7 @@
 //!     .map(|s| (s as f32 * std::f32::consts::TAU * 440.0 / 12_000.0).sin())
 //!     .collect();
 //! let take = transcribe(&signal, 12_000, &Options::default()).unwrap();
-//! assert!(take.abc.contains("L:1/32"));
+//! assert!(take.abc.contains("L:1/16"));
 //! assert!(take.midi.starts_with(b"MThd"));
 //! ~~~
 #![forbid(unsafe_code)]
@@ -15,7 +15,7 @@
 #[cfg(feature = "decode")]
 mod decode;
 #[cfg(feature = "decode")]
-pub use decode::decode;
+pub use decode::{Decoded, decode, decode_mix};
 mod dsp;
 mod export;
 mod grid;
@@ -65,11 +65,14 @@ pub struct Score {
 pub struct Options {
     /// Select a moving high line in preference to a strong accompaniment.
     pub treble: bool,
-    /// Put the line in the Vocal voice. Does not separate sources.
+    /// Apply vocal tracking and write the melody to the Vocal voice.
     pub vocal: bool,
+    /// Set a written octave shift (-2 to 2). None places vocal scores
+    /// in a compact lead-sheet register. Raw events stay at detected pitch.
+    pub octave: Option<i8>,
     /// Quarter notes per minute. None estimates a constant tempo.
     pub bpm: Option<f32>,
-    /// Quarter notes per bar. Select 3 or 4. Defaults to 4.
+    /// Quarter notes per bar. Select 2, 3 or 4. Defaults to 4.
     pub meter: u8,
     /// Single-line title for the ABC header.
     pub title: String,
@@ -78,7 +81,8 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             treble: false,
-            vocal: false,
+            vocal: true,
+            octave: None,
             bpm: None,
             meter: 4,
             title: "N0TATION".into(),
@@ -94,6 +98,8 @@ pub struct Transcription {
     pub score: Score,
     pub events: Vec<Event>,
     pub duration_seconds: f64,
+    /// Octaves added to raw detections in ABC, MIDI and score.notes.
+    pub written_octaves: i8,
     pub omitted_events: usize,
     pub tuning_semitones: f32,
 }
@@ -106,14 +112,34 @@ pub fn transcribe(
     sample_rate: u32,
     options: &Options,
 ) -> Result<Transcription, String> {
+    transcribe_mix(mono, None, sample_rate, options)
+}
+
+/// As [transcribe], with an optional sample-aligned stereo difference channel.
+/// `mono` is (left + right)/2 and `side` is (left - right)/2.
+/// Only the vocal tracker uses stereo position. Harmony hears the full mix.
+pub fn transcribe_mix(
+    mono: &[f32],
+    side: Option<&[f32]>,
+    sample_rate: u32,
+    options: &Options,
+) -> Result<Transcription, String> {
     if !(8_000..=192_000).contains(&sample_rate)
         || !(sample_rate as usize..=600 * sample_rate as usize).contains(&mono.len())
     {
         return Err("Expected 1 to 600 seconds of mono PCM at 8 to 192 kHz".into());
     }
-    if !matches!(options.meter, 3 | 4) || options.bpm.is_some_and(|b| !(40.0..=240.0).contains(&b))
+    if !matches!(options.meter, 2..=4) || options.bpm.is_some_and(|b| !(40.0..=240.0).contains(&b))
     {
-        return Err("Meter must be 3 or 4 and BPM must be 40 to 240".into());
+        return Err("Meter must be 2, 3 or 4 and BPM must be 40 to 240".into());
+    }
+    if options.octave.is_some_and(|n| !(-2..=2).contains(&n)) {
+        return Err("Written octave shift must be -2 to 2".into());
+    }
+    if side
+        .is_some_and(|s| s.len() != mono.len() || s.iter().any(|v| !v.is_finite() || v.abs() > 16.))
+    {
+        return Err("Stereo side channel must be finite, scaled and aligned to mono".into());
     }
     let title = options.title.trim();
     if title.is_empty()
@@ -133,7 +159,18 @@ pub fn transcribe(
     }
     let duration_seconds = mono.len() as f64 / sample_rate as f64;
     let signal = dsp::resample(mono, sample_rate);
-    let (analysis, spectra) = melody::extract(&signal, duration_seconds, options.treble);
+    let difference = if options.vocal {
+        side.map(|s| dsp::resample(s, sample_rate))
+    } else {
+        None
+    };
+    let (analysis, spectra) = melody::extract(
+        &signal,
+        difference.as_deref(),
+        duration_seconds,
+        options.treble,
+        options.vocal,
+    );
     if analysis.notes.is_empty() {
         return Err("No pitched lead detected".into());
     }
@@ -142,10 +179,35 @@ pub fn transcribe(
         if strength > 0.08 { candidate } else { 120. }
     });
     let bpm = (bpm * 10.).round() / 10.;
-    let (notes, omitted_events) = grid::quantize(&analysis.notes, bpm);
-    let step = PPQN / 8;
-    let end_pulse = ((duration_seconds * f64::from(bpm) * 8. / 60.).ceil() as u64 * step)
-        .max(notes.last().map_or(0, Note::end_pulse));
+    let (mut notes, omitted_events) = grid::quantize(&analysis.notes, bpm, options.vocal);
+    let written_octaves = options.octave.unwrap_or_else(|| {
+        if !options.vocal || notes.len() < 8 {
+            return 0;
+        }
+        let mut pitches: Vec<u8> = notes.iter().map(|n| n.pitch).collect();
+        let mid = pitches.len() / 2;
+        let median = *pitches.select_nth_unstable(mid).1;
+        // Use one transposition for the entire take. Never fold individual notes.
+        match median {
+            ..=65 => 1,
+            78.. => -1,
+            _ => 0,
+        }
+    });
+    for n in &mut notes {
+        let pitch = i16::from(n.pitch) + i16::from(written_octaves) * 12;
+        if !(0..=127).contains(&pitch) {
+            return Err("Octave shift exceeded the MIDI range".into());
+        }
+        n.pitch = pitch as u8;
+    }
+    let divisions = if options.vocal { 4 } else { 8 };
+    let step = PPQN / divisions;
+    // An f32 tempo can push an exact bar boundary a fraction of a
+    // sample past the end and force an entire extra bar of ABC padding.
+    let tenths = (bpm * 10.).round() as u64;
+    let cells = (mono.len() as u64 * tenths * divisions).div_ceil(u64::from(sample_rate) * 600);
+    let end_pulse = (cells * step).max(notes.last().map_or(0, Note::end_pulse));
     let (key, chords) = harmony::estimate(&spectra, bpm, options.meter, end_pulse);
     let score = Score {
         title: title.into(),
@@ -165,6 +227,7 @@ pub fn transcribe(
         midi,
         events: analysis.notes,
         duration_seconds,
+        written_octaves,
         omitted_events,
         tuning_semitones: analysis.tuning,
     })

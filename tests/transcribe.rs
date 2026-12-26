@@ -59,7 +59,7 @@ fn resampling_respects_source_origin_and_leading_rest() {
         assert_eq!(out.duration_seconds, 2.);
         assert!(out.abc.contains("M:3/4\n"));
         assert!(out.abc.contains("V: Vocal\nz"));
-        assert!(out.abc.ends_with("V: Ins\nz24 | z24 |\n"));
+        assert!(out.abc.ends_with("V: Ins\nz12 | z12 |\n"));
         assert!(out.midi.starts_with(b"MThd"));
     }
 }

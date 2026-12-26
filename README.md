@@ -1,10 +1,10 @@
 # N0TATION
 
-**Local audio to ABC lead sheet and MIDI in Rust.** N0TATION estimates one foreground melody, tempo, key and major/minor chord changes from a recording. It runs on the CPU without Python, model weights, a GPU or a network connection.
+**Turn a recording into a vocal lead sheet and MIDI, locally in Rust.** The CLI and library estimate one foreground melody, key, constant tempo and chord symbols. They run on a CPU without Python, model weights or a network connection.
 
 **Experimental · [MIT + NO CLAUDE (MITNC-1.0)](LICENSE)**
 
-On one 109.5-second MP3, the release CLI finished in **0.200 s** median across five fresh processes on a Ryzen 9 9950X3D. The earlier SheetSage2 CPU worker took 56.987 s on the same file. The two scores differ substantially. [Timing method and accuracy limitations](docs/benchmark.md)
+Version 0.2 defaults to a vocal score. On one 226-second stereo track the median process time was **0.355 seconds**. The result had no jumps larger than an octave and used 51% fewer Flash score tokens than 0.1. Pitch and rhythm agreement with another transcription remain low. [Read the measurements and limitations](docs/vocal-evaluation.md).
 
 ## Try a recording
 
@@ -14,50 +14,61 @@ Use Rust 1.88 or newer with Cargo. The first build fetches dependencies.
 git clone https://github.com/BAIS1C/N0TATION.git
 cd N0TATION
 cargo build --release --locked
-cargo run --release --locked -- recording.mp3 first-take --treble
+cargo run --release --locked -- recording.mp3 first-take
 ```
 
 Run `target/release/n0tation` directly after building. On Windows the executable is `target\release\n0tation.exe`. You can also drop a recording onto it. A single input creates a sibling folder named `recording.mp3.n0tation`. The CLI refuses existing output folders.
 
 ```text
-n0tation INPUT [NEW_DIRECTORY] [--treble] [--vocal] [--bpm 40..240] [--meter 3|4] [--title TEXT]
+n0tation INPUT [NEW_DIRECTORY] [--treble] [--vocal|--instrumental] [--octave -2..2] [--bpm 40..240] [--meter 2|3|4] [--title TEXT]
 ```
 
-- `--treble` favours a moving high line in a busy arrangement. Start without it for a lower solo instrument.
-- `--vocal` assigns the detected melody to the Vocal voice. The default voice is Ins. No vocal separation or lyrics are inferred.
-- `--bpm` overrides automatic constant-tempo estimation. `--meter 3` selects 3/4. The default is 4/4.
-- `--title` sets the single-line ABC title. The default is `N0TATION`.
-
-The decoder supports MP3, PCM WAV, FLAC, Ogg Vorbis and AAC in M4A. Use a single audio track of 1 to 600 seconds, 8 to 192 kHz and up to 256 MiB. Channels are averaged to mono.
-
-| Output | Contents |
+| Goal | Option |
 | --- | --- |
-| `score.abc` | Two voices, one melody, chord symbols when detectable, 1/32 units, rests and ties |
-| `score.mid` | MIDI format 0 with tempo, meter, melody and chord markers at 960 pulses per quarter |
-| `analysis.json` | Duration, tempo, key, counts, grid omissions, decode and transcription times |
-| `events.json` | Raw note times in seconds and a quantized score in pulses |
+| Vocal lead sheet | Default or `--vocal`. Prefers centred harmonic sources, uses the Vocal voice and a 1/16 grid. |
+| Keep detected pitches in ABC and MIDI | `--octave 0`. Otherwise vocal mode may shift the entire score one octave into a higher or lower register. |
+| Transpose the written part | `--octave -2` through `--octave 2`. Raw events always retain detected pitches. |
+| Instrumental or wider range | `--instrumental` uses the Ins voice, a 1/32 grid and no automatic octave shift. |
+| Favour a moving high line | Add `--treble` to either mode. |
+| Supply a known pulse or meter | `--bpm 96 --meter 3` for 96 BPM in 3/4. The defaults estimate one tempo and assume 4/4. |
+| Name the score | `--title "First take"` sets a single-line ABC title. |
 
-Use `duration_s` for the original decoded duration. The ABC includes rests to complete its last bar. Review pitch, rhythm and chords before performing or publishing a score. Fast passages, octave ambiguity, tempo changes, silence between chords and dense mixes can cause errors. Event confidence is relative salience, not a probability.
+The decoder supports MP3, PCM WAV, FLAC, Ogg Vorbis and AAC in M4A. Use a single audio track of 1 to 600 seconds, 8 to 192 kHz and up to 256 MiB. Stereo focus is available through 96 kHz. Other layouts and higher rates use the channel average.
+
+## Read the result
+
+| File | Contents |
+| --- | --- |
+| `score.abc` | Four-bar blocks with Vocal and Ins voices, one melody, chord symbols when detected, rests and ties |
+| `score.mid` | Format 0 with tempo, meter, the written melody and chord markers at 960 pulses per quarter |
+| `analysis.json` | Source duration, voice, tempo, key, written octave shift, counts, partial status and timings |
+| `events.json` | Raw detections in seconds plus the written score in pulses |
+
+Check `written_octaves` before comparing pitches. With eight or more notes, the vocal default raises a median MIDI pitch of 65 or lower by one octave, or lowers a median of 78 or higher by one octave. The shift applies to every written note. Use `--octave 0` when matching the sound of a recording matters.
+
+Check `partial` and `grid_collisions_omitted` for attacks that could not fit the grid. Zero omissions means all detected events fit. The detector can still miss notes or follow accompaniment. Use `duration_s` for the source duration. ABC rests complete the last bar. Review the result before using it for performance. This is a single-line estimate without lyrics or stem separation.
 
 ## Use the Rust library
 
-For a host that already supplies mono PCM, disable the decoder and CLI.
+For a host that supplies PCM, disable the decoder and CLI.
 
 ```toml
 [dependencies]
-n0tation = { git = "https://github.com/BAIS1C/N0TATION.git", tag = "v0.1.0", default-features = false }
+n0tation = { git = "https://github.com/BAIS1C/N0TATION.git", tag = "v0.2.0", default-features = false }
 ```
 
 ```rust
 use n0tation::{Options, Transcription, transcribe};
 
 fn analyse(samples: &[f32], sample_rate: u32) -> Result<Transcription, String> {
-    let options = Options { treble: true, ..Options::default() };
+    let options = Options { octave: Some(0), ..Options::default() };
     transcribe(samples, sample_rate, &options)
 }
 ```
 
-Supply finite mono samples with nominal amplitude from -1 to 1. The result provides `abc`, `midi`, `score`, `events`, `duration_seconds` and `omitted_events`. With default features enabled, `n0tation::decode(path)` returns mono samples and the source sample rate.
+Supply finite mono samples with nominal amplitude from -1 to 1. For stereo use `transcribe_mix(&mid, Some(&side), sample_rate, &options)` where mid is (left + right)/2 and side is (left - right)/2. With default features, `decode_mix(path)` supplies these channels. The mono `decode(path)` API remains available.
+
+**Migrating from 0.1** Set `vocal: false` to keep instrumental routing. Add `octave: None` to complete `Options` literals or use `..Options::default()`. Output layout, timing and chord estimates have changed in both modes.
 
 ## Verify locally
 
@@ -68,7 +79,7 @@ cargo test --release --locked --no-default-features
 cargo clippy --release --locked --all-targets -- -D warnings
 ```
 
-Tests use synthetic signals. No recordings or reference scores are bundled. See the [module guide](docs/architecture.md) for the signal path.
+Tests use synthetic signals. No recordings or reference scores are bundled. See the [module guide](docs/architecture.md) for the signal path and [0.1 benchmark](docs/benchmark.md) for the earlier CPU comparison.
 
 ## Licence
 
