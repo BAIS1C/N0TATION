@@ -1,0 +1,13 @@
+/target/
+/runs/
+*.n0tation/
+*.abc
+*.midi
+*.mid
+*.mp3
+*.wav
+*.flac
+*.m4a
+*.ogg
+*.exe
+.env

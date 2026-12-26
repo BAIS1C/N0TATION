@@ -1,0 +1,122 @@
+//! N0TATION command-line interface. Codex Desktop GPT-6 (gpt-6).
+#![forbid(unsafe_code)]
+use n0tation::{Options, decode, transcribe};
+use serde_json::json;
+use std::{
+    env, fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Instant,
+};
+const USAGE: &str = "n0tation INPUT [NEW_DIRECTORY] [--treble] [--vocal] [--bpm 40..240] [--meter 3|4] [--title TEXT]";
+fn save(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let mut f = fs::File::create_new(dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
+    f.write_all(bytes)
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("{name}: {e}"))
+}
+fn run() -> Result<(), String> {
+    let start = Instant::now();
+    let mut args = env::args_os().skip(1).peekable();
+    let Some(input) = args.next() else {
+        return Err(USAGE.into());
+    };
+    if input == "--help" || input == "-h" {
+        println!(
+            "N0TATION {}\n{USAGE}\n\nOutputs score.abc, score.mid, analysis.json and events.json.\nDefault directory: INPUT.n0tation. Existing directories are left alone.\n--treble favours a moving upper register. --vocal assigns the line to Vocal.\nDefault meter is 4/4. BPM is estimated unless specified.",
+            env!("CARGO_PKG_VERSION")
+        );
+        return Ok(());
+    }
+    if input == "--version" || input == "-V" {
+        println!("N0TATION {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    let dir = if args
+        .peek()
+        .is_some_and(|s| !s.to_string_lossy().starts_with('-'))
+    {
+        PathBuf::from(args.next().unwrap())
+    } else {
+        let mut dst = input.clone();
+        dst.push(".n0tation");
+        PathBuf::from(dst)
+    };
+    let mut opt = Options::default();
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--treble") => opt.treble = true,
+            Some("--vocal") => opt.vocal = true,
+            Some("--bpm") => {
+                opt.bpm = Some(
+                    args.next()
+                        .and_then(|s| s.to_str()?.parse().ok())
+                        .ok_or("Expected --bpm NUMBER")?,
+                )
+            }
+            Some("--meter") => {
+                opt.meter = args
+                    .next()
+                    .and_then(|s| s.to_str()?.parse().ok())
+                    .ok_or("Expected --meter 3 or 4")?
+            }
+            Some("--title") => {
+                opt.title = args
+                    .next()
+                    .and_then(|s| s.into_string().ok())
+                    .ok_or("Expected --title TEXT")?
+            }
+            _ => {
+                return Err(format!(
+                    "Unknown option: {}\n{USAGE}",
+                    arg.to_string_lossy()
+                ));
+            }
+        }
+    }
+    if dir.try_exists().map_err(|e| e.to_string())? {
+        return Err("Choose a new output directory".into());
+    }
+    let (samples, rate) = decode(Path::new(&input))?;
+    let decoded = start.elapsed();
+    let take = transcribe(&samples, rate, &opt)?;
+    let analysed = start.elapsed();
+    let s = &take.score;
+    let summary = json!({
+        "product":"N0TATION","version":env!("CARGO_PKG_VERSION"),
+        "duration_s":take.duration_seconds,"sample_rate":rate,"ppqn":n0tation::PPQN,
+        "treble":opt.treble,"voice":if opt.vocal{"Vocal"}else{"Ins"},
+        "bpm":(f64::from(s.bpm)*10.).round()/10.,"meter":format!("{}/4",s.meter),"key":s.key,"notes":s.notes.len(),
+        "chords":s.chords.len(),"grid_collisions_omitted":take.omitted_events,
+        "tuning_semitones":take.tuning_semitones,
+        "decode_s":decoded.as_secs_f64(),"transcribe_s":(analysed-decoded).as_secs_f64()
+    });
+    let pretty = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;
+    let events =
+        serde_json::to_vec(&json!({"events":take.events,"score":s})).map_err(|e| e.to_string())?;
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    save(&dir, "score.abc", take.abc.as_bytes())?;
+    save(&dir, "score.mid", &take.midi)?;
+    save(&dir, "events.json", &events)?;
+    save(&dir, "analysis.json", pretty.as_bytes())?;
+    println!("{pretty}");
+    eprintln!(
+        "Wrote {} in {:.3} s",
+        dir.display(),
+        start.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("n0tation: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
