@@ -1,0 +1,14 @@
+/target/
+__pycache__/
+/runs/
+/weights/
+*.pt
+*.safetensors
+*.zip
+*.wav
+*.flac
+*.mp3
+*.midi
+*.mid
+*.abc
+*.n0tation/
