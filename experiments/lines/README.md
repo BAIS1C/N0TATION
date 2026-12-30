@@ -1,4 +1,6 @@
-# Lines · Four-stem transcription experiment
+# Lines · Original four-stem experiment
+
+For current use, build [N0TATION from the repository root](../../README.md). The default command includes Sustain and handles both files and stem folders. This earlier detector and its separate runner remain here for reproducible comparisons.
 
 Codex Desktop GPT-6 (gpt-6) · 30 December 2026 SGT
 

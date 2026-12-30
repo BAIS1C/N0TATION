@@ -1,9 +1,9 @@
 [package]
 name = "n0tation"
-version = "0.3.0"
+version = "0.4.0-dev"
 edition = "2024"
 rust-version = "1.88"
-description = "Offline audio to ABC lead sheet and MIDI transcription for Rust"
+description = "Local vocal and four-stem transcription to ABC, MIDI and timed events"
 license-file = "LICENSE"
 repository = "https://github.com/BAIS1C/N0TATION"
 keywords = ["music", "transcription", "abc", "midi", "dsp"]

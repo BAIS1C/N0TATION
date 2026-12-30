@@ -1,4 +1,4 @@
-//! N0TATION turns mono PCM into a single lead line with chord symbols.
+//! N0TATION transcribes a vocal or instrumental line and chord symbols from PCM.
 //! Codex Desktop GPT-6 (gpt-6).
 //!
 //! ~~~
@@ -16,11 +16,36 @@
 mod decode;
 #[cfg(feature = "decode")]
 pub use decode::{Decoded, decode, decode_mix};
+#[path = "vocal/articulation.rs"]
+mod articulation;
+#[path = "vocal/attacks.rs"]
+mod attacks;
+#[path = "vocal/breath.rs"]
+mod breath;
+#[path = "vocal/contour.rs"]
+mod contour;
+#[path = "vocal/decode_lead.rs"]
+mod decode_lead;
 mod dsp;
 mod export;
 mod grid;
 mod harmony;
 mod melody;
+#[path = "vocal/partials.rs"]
+mod partials;
+#[cfg(feature = "decode")]
+pub mod parts;
+#[path = "vocal/period.rs"]
+mod period;
+#[path = "parts/precise.rs"]
+mod precise;
+#[path = "vocal/presence.rs"]
+mod presence;
+#[path = "vocal/singer.rs"]
+mod singer;
+#[path = "vocal/sustain.rs"]
+mod sustain;
+
 pub use melody::Event;
 use serde::Serialize;
 
@@ -208,17 +233,34 @@ fn analyse(
         lead.resize(signal.len(), 0.);
         let (mut analysis, _) =
             melody::extract(&lead, None, duration_seconds, options.treble, true);
+        let mut refined = sustain::detect(&lead, &analysis.notes);
+        if options.treble {
+            sustain::preserve_focus(&mut refined, &analysis.notes);
+        }
+        analysis.notes = refined;
         let (onset, spectra) = melody::accompaniment(&signal);
         analysis.onset = onset;
         (analysis, spectra)
     } else {
-        melody::extract(
+        let (mut analysis, spectra) = melody::extract(
             &signal,
             difference.as_deref(),
             duration_seconds,
             options.treble,
             options.vocal,
-        )
+        );
+        if options.vocal {
+            let mut refined = sustain::detect(&signal, &analysis.notes);
+            if options.treble
+                || difference
+                    .as_ref()
+                    .is_some_and(|s| s.iter().any(|v| v.abs() > 1e-6))
+            {
+                sustain::preserve_focus(&mut refined, &analysis.notes);
+            }
+            analysis.notes = refined;
+        }
+        (analysis, spectra)
     };
     if analysis.notes.is_empty() {
         return Err("No pitched lead detected".into());
@@ -267,4 +309,43 @@ fn analyse(
         omitted_events,
         tuning_semitones: analysis.tuning,
     })
+}
+
+fn precise_notes(events: &[melody::Event], bpm: f32, denominator: u64) -> (Vec<Note>, usize) {
+    // Evaluate the same quantizer in a scaled timebase, then restore PPQN.
+    assert!(matches!(denominator, 32 | 64 | 128 | 256));
+    let scale = denominator / 32;
+    let (mut notes, omitted) = grid::quantize(events, bpm * scale as f32, false);
+    for note in &mut notes {
+        note.start_pulse /= scale;
+        note.duration_pulses /= scale;
+    }
+    (notes, omitted)
+}
+
+impl Transcription {
+    /// Rebuild the vocal score on the 1/128 grid from original event times.
+    /// This preserves written transposition and avoids rounding a second time.
+    pub fn fine_vocal_score(mut self) -> Result<Self, String> {
+        if !self.score.vocal {
+            return Err("Fine vocal grid requires a vocal part".into());
+        }
+        let (mut notes, omitted) = precise_notes(&self.events, self.score.bpm, 128);
+        for n in &mut notes {
+            let pitch = i16::from(n.pitch) + i16::from(self.written_octaves) * 12;
+            if !(0..=127).contains(&pitch) {
+                return Err("Octave shift exceeded the MIDI range".into());
+            }
+            n.pitch = pitch as u8;
+        }
+        self.score.end_pulse = self
+            .score
+            .end_pulse
+            .max(notes.last().map_or(0, Note::end_pulse));
+        self.score.notes = notes;
+        self.omitted_events = omitted;
+        self.abc = precise::abc(&self.score, 128)?;
+        self.midi = export::midi(&self.score);
+        Ok(self)
+    }
 }

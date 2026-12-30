@@ -11,3 +11,7 @@
 *.ogg
 *.exe
 .env
+/weights/
+*.pt
+*.safetensors
+__pycache__/
